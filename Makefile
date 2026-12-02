@@ -8,7 +8,7 @@ help:
 	@echo "  make eval        - Run evaluation harness"
 	@echo "  make fixture     - Generate test fixture PDF"
 	@echo "  make clean       - Clean generated files"
-	@echo "  make test        - Run basic smoke tests"
+	@echo "  make test        - Run backend unit tests (no OpenAI key)"
 	@echo ""
 
 setup:
@@ -43,7 +43,5 @@ clean:
 	@echo "Clean complete"
 
 test:
-	@echo "Running smoke tests..."
-	cd backend && python3 -c "import app; print('✓ Backend imports OK')"
-	cd frontend && npm run build --if-present
-	@echo "✓ Tests passed"
+	@echo "Running backend unit tests..."
+	cd backend && python3 -m pytest -q

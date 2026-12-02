@@ -1,8 +1,11 @@
 flask
 flask-cors
+Flask-Limiter
+pytest
 langchain
 langchain-community
 langchain-openai
+langchain-text-splitters
 langchainhub
 chromadb
 python-dotenv

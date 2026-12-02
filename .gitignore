@@ -50,3 +50,10 @@ evals/fixtures/*.pdf
 
 # Logs
 *.log
+
+# Tests
+.pytest_cache/
+backend/.pytest_cache/
+
+# Agent decision logs (committed copy lives in evals/)
+.audit/

@@ -14,7 +14,8 @@ Ask questions about PDFs and web pages. Get answers with citations showing exact
 - **Chat history**: Follow-up questions understand previous conversation context
 - **User accounts**: JWT-based auth, PostgreSQL storage for chats and messages
 - **Streaming**: Token-by-token response generation
-- **Structured logs**: JSON traces with request IDs, token counts, latency
+- **Structured logs**: JSON traces with request IDs, real token counts from OpenAI, latency
+- **Rate limits**: Per-user budgets on authenticated APIs, IP budgets on login and register
 
 ## How It Works
 
@@ -105,15 +106,17 @@ npm start
 
 ## API
 
-All endpoints require JWT auth (`Authorization: Bearer <token>`):
+Authenticated endpoints require JWT auth (`Authorization: Bearer <token>`). Login and register are public and rate-limited by IP.
+
+A rate-limited request returns HTTP 429 with a JSON body (`error: rate_limit_exceeded`) and a `Retry-After` header.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/load_doc` | POST | Upload PDF or submit URL, get summary |
 | `/api/get_answer` | POST | Ask question, get answer + citations |
 | `/api/get_answer_stream` | POST | Stream answer with citations |
-| `/auth/register` | POST | Create user account |
-| `/auth/login` | POST | Get JWT token |
+| `/api/register` | POST | Create user account |
+| `/api/login` | POST | Get JWT token |
 
 **Upload PDF:**
 ```bash
@@ -149,7 +152,8 @@ curl -X POST http://localhost:5000/api/load_doc \
   "token_usage": {
     "prompt_tokens": 850,
     "completion_tokens": 120,
-    "total_tokens": 970
+    "total_tokens": 970,
+    "embedding_tokens": null
   }
 }
 ```
@@ -201,28 +205,40 @@ separators=["\n\n", "\n", " ", ""]  # Prefer paragraph boundaries
 
 ### Logging
 
-Every request generates a JSON log:
-```json
-{
-  "request_id": "...",
-  "timestamp": 1704067200.0,
-  "question": "What is the company revenue?",
-  "answer": "...",
-  "citations": [...],
-  "token_usage": {"prompt_tokens": 850, "completion_tokens": 120, "total_tokens": 970},
-  "latency_ms": 1234,
-  "retrieval_count": 4,
-  "model": "gpt-3.5-turbo-0125"
-}
-```
+Every answer request writes a JSON trace with `request_id`, citations, latency, model, and token usage. Token fields come from OpenAI usage metadata via LangChain's OpenAI callback. Streaming answers request stream usage on `/api/get_answer_stream`. If the API does not return usage for a path, those fields are `null`. They are not estimated.
 
-Token counts are estimates (word count × 1.3). For exact counts, parse OpenAI API response usage fields.
+The JSON examples in this README show the payload shape. The numbers in them are not a measured workload.
 
 Optional LangSmith integration: set `LANGCHAIN_TRACING_V2=true` in `.env`.
 
+### Rate limits
+
+Defaults (override in `.env`):
+
+- Authenticated APIs: `60 per minute` per JWT identity
+- `/api/login` and `/api/register`: `10 per minute` per IP
+- Storage: `memory://` (one process). Set `RATELIMIT_STORAGE_URI=redis://...` for multiple backend instances.
+
+The process exits at startup if `OPENAI_API_KEY` or `JWT_SECRET_KEY` is missing, except when `TESTING=1`.
+
+## Tests
+
+Unit tests do not call OpenAI. They cover URL extraction, PDF vs URL citations, token-usage parsing from stubbed LLM responses, and per-user 429s.
+
+```bash
+make test
+
+# Or:
+cd backend
+pip install -r requirements.txt
+python -m pytest
+```
+
+GitHub Actions runs the same suite on every push and pull request, with no `OPENAI_API_KEY`.
+
 ## Evaluation
 
-The `evals/` directory includes a test harness with PDF and HTML fixtures:
+The `evals/` directory includes a test harness with PDF and HTML fixtures. This path calls OpenAI and is optional.
 
 ```bash
 make eval
@@ -240,16 +256,16 @@ python3 run_evals.py            # Runs 15 test questions
 - Groundedness: % of answers containing retrieved context
 - Latency and token usage per query
 
-Note: Numbers are not pre-run. `make eval` requires an OpenAI API key to generate actual metrics.
+Numbers are not pre-run. `make eval` requires an OpenAI API key.
 
 ## Limitations
 
 **Current constraints:**
 - **Single document per session**: Each upload replaces the in-memory vector store
 - **Ephemeral embeddings**: Lost on restart (Chroma in-memory)
-- **Token estimates**: Word count × 1.3, not parsed from API responses
 - **No re-ranking**: Uses basic vector similarity only
 - **No multi-doc search**: Can't query across multiple PDFs/URLs at once
+- **In-memory rate limits**: Multi-instance deployments need `RATELIMIT_STORAGE_URI` pointed at Redis
 
 **URL fetching limits:**
 - 30-second timeout
@@ -257,30 +273,21 @@ Note: Numbers are not pre-run. `make eval` requires an OpenAI API key to generat
 - Main content only (no nav, ads, footers)
 - Single GET request, no crawling
 
-## Cost & Latency
+## Cost and latency
 
-Estimated per typical document (3 pages, ~1200 tokens):
-
-- Embedding: ~$0.0001 per document (one-time)
-- Query: ~$0.002 per Q&A (4 chunks × 250 tokens + generation)
-- Latency: ~1-2s per query
+Not yet measured on a production workload. Token counts in API responses and JSON traces are the values OpenAI returns. Run `make eval` with an API key to collect latency and token numbers for the fixture set.
 
 ## Development
 
 ```bash
-# Run evals
+# Unit tests (no OpenAI key)
+make test
+
+# Optional evals (requires OPENAI_API_KEY)
 make eval
 
 # Clean artifacts
 make clean
-
-# Backend tests
-cd backend
-pytest
-
-# Lint/format
-flake8 app/
-black app/
 ```
 
 ## Project Structure
@@ -294,8 +301,11 @@ documate/
 │   │   ├── auth/routes.py
 │   │   └── main/
 │   │       ├── routes.py
+│   │       ├── citations.py
+│   │       ├── token_usage.py
 │   │       ├── llm/document_rag.py
 │   │       └── utils.py
+│   ├── tests/
 │   ├── requirements.txt
 │   └── Dockerfile
 ├── frontend/
@@ -307,6 +317,7 @@ documate/
 │   ├── test_cases.py
 │   ├── run_evals.py
 │   └── test_url_ingest.py
+├── .github/workflows/ci.yml
 ├── docker-compose.yml
 ├── Makefile
 └── README.md
@@ -316,11 +327,10 @@ documate/
 
 Not implemented yet:
 
-- Persistent vector store (Chroma → disk or Pinecone/Weaviate)
+- Persistent vector store (Chroma to disk or a hosted vector DB)
 - Multi-document retrieval across sources
 - Hybrid search (BM25 + vector)
 - Re-ranking with cross-encoder
-- Actual token counting from OpenAI API responses
 - Query expansion and confidence scoring
 
 ## Contact
