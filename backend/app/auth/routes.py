@@ -1,14 +1,15 @@
 from flask import Blueprint, jsonify, request
-from app import db, jwt, ACCESS_EXPIRES
+from app import db, jwt, limiter, _auth_rate_limit
 from app.models import User
-from flask_jwt_extended import create_access_token, jwt_required, current_user, get_jwt
-# import redis
+from flask_jwt_extended import create_access_token, jwt_required, current_user
 
 auth = Blueprint("auth", __name__)
 
 
 @jwt.user_identity_loader
 def user_identity_lookup(user):
+    if isinstance(user, str):
+        return user
     return user.email
 
 @jwt.user_lookup_loader
@@ -17,6 +18,7 @@ def user_lookup_callback(_jwt_header, jwt_data):
     return User.query.filter_by(email=identity).one_or_none()
 
 @auth.route("/api/register", methods=["POST"])
+@limiter.limit(_auth_rate_limit)
 def register():
     try:
         if current_user:
@@ -33,6 +35,7 @@ def register():
 
 
 @auth.route("/api/login", methods=["POST"])
+@limiter.limit(_auth_rate_limit)
 def login():
     if current_user:
         return jsonify({'message': f'{current_user.email} already logged in'}), 401
@@ -51,27 +54,4 @@ def login():
 def logout():
     if current_user:
         return jsonify({'message': f'{current_user.email} Logged out successfully'})
-    # return jsonify({'message': 'User not logged in'}), 401
-
-# jwt_redis_blocklist = redis.StrictRedis(
-#     host="localhost", port=6379, db=0, decode_responses=True
-# )
-
-# @jwt.token_in_blocklist_loader
-# def check_if_token_is_revoked(jwt_header, jwt_payload: dict):
-#     jti = jwt_payload["jti"]
-#     token_in_redis = jwt_redis_blocklist.get(jti)
-#     return token_in_redis is not None
-
-# @app.route("/logout", methods=["DELETE"])
-# @jwt_required()
-# def logout():
-#     jti = get_jwt()["jti"]
-#     jwt_redis_blocklist.set(jti, "", ex=ACCESS_EXPIRES)
-#     return jsonify(msg="Access token revoked")
-
-
-# @auth.app_context_processor
-# def inject_current_user():
-#     return dict(current_user=get_current_user())
 

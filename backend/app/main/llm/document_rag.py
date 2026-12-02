@@ -1,7 +1,8 @@
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_community.vectorstores import Chroma
-from langchain_core.runnables import RunnablePassthrough, RunnableParallel
+from langchain_community.callbacks import get_openai_callback
+from langchain_core.runnables import RunnablePassthrough
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.messages import AIMessage, HumanMessage
@@ -11,7 +12,8 @@ import uuid
 import json
 import logging
 
-from app.main.utils import extract_lcdocs_from_file
+from app.main.citations import format_citations
+from app.main.token_usage import parse_token_usage
 
 logging.basicConfig(
     level=logging.INFO,
@@ -21,12 +23,24 @@ logger = logging.getLogger(__name__)
 
 RAG_CHAIN = None
 RETRIEVER = None
-chatModel = ChatOpenAI(model_name="gpt-3.5-turbo-0125", temperature=0)
+CHAT_MODEL_NAME = "gpt-3.5-turbo-0125"
+_chat_model = None
+
+
+def get_chat_model():
+    global _chat_model
+    if _chat_model is None:
+        _chat_model = ChatOpenAI(
+            model_name=CHAT_MODEL_NAME,
+            temperature=0,
+            stream_usage=True,
+        )
+    return _chat_model
 
 def initialize_qa_rag_chain(docs):
     global RAG_CHAIN, RETRIEVER
 
-    RETRIEVER = create_doc_retriever(docs)
+    RETRIEVER, embedding_tokens = create_doc_retriever(docs)
     qa_system_prompt = """You are an assistant for question-answering tasks. \
 Use the following pieces of retrieved context to answer the question. \
 If you don't know the answer, just say that you don't know. \
@@ -55,10 +69,10 @@ Use three sentences maximum and keep the answer concise.\
             source_documents=get_contextualized_question | RETRIEVER
         )
         | qa_prompt
-        | chatModel
+        | get_chat_model()
         | StrOutputParser()
     )
-    return RAG_CHAIN
+    return embedding_tokens
 
 def create_doc_retriever(docs):
     text_splitter = RecursiveCharacterTextSplitter(
@@ -69,16 +83,21 @@ def create_doc_retriever(docs):
     )
     splits = text_splitter.split_documents(docs)
     
-    # Enrich metadata with chunk information for better citations
     for idx, split in enumerate(splits):
         split.metadata['chunk_id'] = idx
-        
-    vectorstore = Chroma.from_documents(
-        documents=splits, 
-        embedding=OpenAIEmbeddings(model="text-embedding-3-small")
-    )
+
+    embedding_tokens = None
+    with get_openai_callback() as cb:
+        vectorstore = Chroma.from_documents(
+            documents=splits, 
+            embedding=OpenAIEmbeddings(model="text-embedding-3-small")
+        )
+        embedding_usage = parse_token_usage(cb)
+        embedding_tokens = embedding_usage.get("total_tokens")
+        if embedding_tokens is None:
+            embedding_tokens = embedding_usage.get("prompt_tokens")
     retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
-    return retriever
+    return retriever, embedding_tokens
 
 def create_contextualized_q_chain():
     contextualize_q_system_prompt = """Given a chat history and the latest user question \
@@ -93,7 +112,7 @@ just reformulate it if needed and otherwise return it as is."""
             ("human", "{question}"),
         ]
     )
-    contextualize_q_chain = contextualize_q_prompt | chatModel | StrOutputParser()
+    contextualize_q_chain = contextualize_q_prompt | get_chat_model() | StrOutputParser()
     return contextualize_q_chain
 
 def create_rag_input_dict(question, chat_history):
@@ -106,8 +125,7 @@ def create_rag_input_dict(question, chat_history):
 
 
 
-def log_request_trace(request_id, question, answer, citations, token_usage, latency_ms, retrieval_count):
-    """Log structured trace data for observability"""
+def log_request_trace(request_id, question, answer, citations, token_usage, latency_ms, retrieval_count, model=None):
     trace = {
         "request_id": request_id,
         "timestamp": time.time(),
@@ -117,67 +135,17 @@ def log_request_trace(request_id, question, answer, citations, token_usage, late
         "token_usage": token_usage,
         "latency_ms": latency_ms,
         "retrieval_count": retrieval_count,
-        "model": "gpt-3.5-turbo-0125"
+        "model": model or CHAT_MODEL_NAME
     }
     logger.info(json.dumps(trace))
     return trace
 
 
-def format_citations(source_docs):
-    """Format retrieved documents into citation objects with source type distinction"""
-    citations = []
-    seen_chunks = set()
-    
-    for doc in source_docs:
-        source_type = doc.metadata.get('source_type', 'pdf')
-        
-        # Create unique chunk key based on source type
-        if source_type == 'url':
-            chunk_key = (doc.metadata.get('url', ''), doc.metadata.get('chunk_id', 'N/A'))
-        else:
-            chunk_key = (doc.metadata.get('page', 'N/A'), doc.metadata.get('chunk_id', 'N/A'))
-        
-        if chunk_key not in seen_chunks:
-            citation = {
-                'chunk_id': doc.metadata.get('chunk_id', 'N/A'),
-                'text': doc.page_content[:200] + '...' if len(doc.page_content) > 200 else doc.page_content,
-                'source': doc.metadata.get('source', 'Unknown'),
-                'source_type': source_type
-            }
-            
-            # Add type-specific fields
-            if source_type == 'url':
-                citation['url'] = doc.metadata.get('url', 'Unknown')
-                citation['title'] = doc.metadata.get('title', 'Untitled')
-                citation['page'] = None  # URLs don't have pages
-            else:
-                citation['page'] = doc.metadata.get('page', 'N/A')
-                citation['url'] = None
-                citation['title'] = None
-            
-            citations.append(citation)
-            seen_chunks.add(chunk_key)
-    
-    return citations
-
-
 def extract_and_load_document(file):
-    """Legacy function for file uploads - redirects to extract_and_load_source"""
     return extract_and_load_source(file, source_type='file')
 
 
-def extract_and_load_source(source, source_type='file', source_name=None):
-    """
-    Extract and load a source (file or URL) into the RAG system.
-    
-    Args:
-        source: File object (for type='file') or URL string (for type='url')
-        source_type: 'file' or 'url'
-        source_name: Optional display name for the source
-    
-    Returns:
-        dict with answer, citations, request_id, latency_ms, token_usage
-    """
+def extract_and_load_source(source, source_type='file'):
     request_id = str(uuid.uuid4())
     start_time = time.time()
     
@@ -188,33 +156,21 @@ def extract_and_load_source(source, source_type='file', source_name=None):
         if not docs:
             raise ValueError(f"Failed to extract documents from {source_type}")
             
-        initialize_qa_rag_chain(docs)
+        embedding_tokens = initialize_qa_rag_chain(docs)
         
-        # Get summary with retrieval tracking
         question = 'Provide a detailed summary of the document'
         rag_input = create_rag_input_dict(question, [])
         
-        # Manually retrieve documents for citations
-        retrieved_docs = RETRIEVER.invoke(question)
+        with get_openai_callback() as cb:
+            retrieved_docs = RETRIEVER.invoke(question)
+            result = RAG_CHAIN.invoke(rag_input)
+            token_usage = parse_token_usage(cb)
+
+        token_usage["embedding_tokens"] = embedding_tokens
         
-        # Get answer
-        result = RAG_CHAIN.invoke(rag_input)
-        
-        # Calculate metrics
         latency_ms = (time.time() - start_time) * 1000
-        
-        # Estimate token usage (rough approximation)
-        prompt_tokens = sum(len(doc.page_content.split()) for doc in retrieved_docs) + len(question.split())
-        completion_tokens = len(result.split())
-        token_usage = {
-            "prompt_tokens": prompt_tokens * 1.3,  # rough estimate
-            "completion_tokens": completion_tokens * 1.3,
-            "total_tokens": (prompt_tokens + completion_tokens) * 1.3
-        }
-        
         citations = format_citations(retrieved_docs)
         
-        # Log trace
         log_request_trace(
             request_id=request_id,
             question=question,
@@ -222,7 +178,8 @@ def extract_and_load_source(source, source_type='file', source_name=None):
             citations=citations,
             token_usage=token_usage,
             latency_ms=latency_ms,
-            retrieval_count=len(retrieved_docs)
+            retrieval_count=len(retrieved_docs),
+            model=CHAT_MODEL_NAME
         )
         
         return {
@@ -244,28 +201,15 @@ def get_answer_from_rag(question, chat_history):
     
     try:
         rag_input_dict = create_rag_input_dict(question, chat_history)
+
+        with get_openai_callback() as cb:
+            retrieved_docs = RETRIEVER.invoke(question)
+            result = RAG_CHAIN.invoke(rag_input_dict)
+            token_usage = parse_token_usage(cb)
         
-        # Manually retrieve documents for citations
-        retrieved_docs = RETRIEVER.invoke(question)
-        
-        # Get answer
-        result = RAG_CHAIN.invoke(rag_input_dict)
-        
-        # Calculate metrics
         latency_ms = (time.time() - start_time) * 1000
-        
-        # Estimate token usage
-        prompt_tokens = sum(len(doc.page_content.split()) for doc in retrieved_docs) + len(question.split())
-        completion_tokens = len(result.split())
-        token_usage = {
-            "prompt_tokens": prompt_tokens * 1.3,
-            "completion_tokens": completion_tokens * 1.3,
-            "total_tokens": (prompt_tokens + completion_tokens) * 1.3
-        }
-        
         citations = format_citations(retrieved_docs)
         
-        # Log trace
         log_request_trace(
             request_id=request_id,
             question=question,
@@ -273,7 +217,8 @@ def get_answer_from_rag(question, chat_history):
             citations=citations,
             token_usage=token_usage,
             latency_ms=latency_ms,
-            retrieval_count=len(retrieved_docs)
+            retrieval_count=len(retrieved_docs),
+            model=CHAT_MODEL_NAME
         )
         
         return {
@@ -290,45 +235,35 @@ def get_answer_from_rag(question, chat_history):
         raise e
 
 def get_answer_from_rag_stream(question, chat_history):
-    """Stream RAG response with citations"""
     request_id = str(uuid.uuid4())
     start_time = time.time()
     
     try:
         rag_input_dict = create_rag_input_dict(question, chat_history)
-        
-        # Retrieve documents for citations
-        retrieved_docs = RETRIEVER.invoke(question)
-        citations = format_citations(retrieved_docs)
-        
-        # Yield citations first
-        yield json.dumps({
-            'type': 'citations',
-            'data': citations,
-            'request_id': request_id
-        }) + '\n'
-        
-        # Stream answer
-        full_answer = ""
-        for chunk in RAG_CHAIN.stream(rag_input_dict):
-            if chunk:
-                full_answer += chunk
-                yield json.dumps({
-                    'type': 'token',
-                    'data': chunk
-                }) + '\n'
-        
-        # Calculate final metrics
+
+        with get_openai_callback() as cb:
+            retrieved_docs = RETRIEVER.invoke(question)
+            citations = format_citations(retrieved_docs)
+
+            yield json.dumps({
+                'type': 'citations',
+                'data': citations,
+                'request_id': request_id
+            }) + '\n'
+
+            full_answer = ""
+            for chunk in RAG_CHAIN.stream(rag_input_dict):
+                if chunk:
+                    full_answer += chunk
+                    yield json.dumps({
+                        'type': 'token',
+                        'data': chunk
+                    }) + '\n'
+
+            token_usage = parse_token_usage(cb)
+
         latency_ms = (time.time() - start_time) * 1000
-        prompt_tokens = sum(len(doc.page_content.split()) for doc in retrieved_docs) + len(question.split())
-        completion_tokens = len(full_answer.split())
-        token_usage = {
-            "prompt_tokens": prompt_tokens * 1.3,
-            "completion_tokens": completion_tokens * 1.3,
-            "total_tokens": (prompt_tokens + completion_tokens) * 1.3
-        }
         
-        # Log trace
         log_request_trace(
             request_id=request_id,
             question=question,
@@ -336,10 +271,10 @@ def get_answer_from_rag_stream(question, chat_history):
             citations=citations,
             token_usage=token_usage,
             latency_ms=latency_ms,
-            retrieval_count=len(retrieved_docs)
+            retrieval_count=len(retrieved_docs),
+            model=CHAT_MODEL_NAME
         )
         
-        # Yield final metrics
         yield json.dumps({
             'type': 'metrics',
             'data': {

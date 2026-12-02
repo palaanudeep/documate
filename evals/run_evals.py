@@ -63,8 +63,10 @@ class EvalMetrics:
             self.grounded_answers += 1
         
         # Accumulate metrics
-        self.total_latency_ms += result.get('latency_ms', 0)
-        self.total_tokens += result.get('token_usage', {}).get('total_tokens', 0)
+        self.total_latency_ms += result.get('latency_ms', 0) or 0
+        tokens = result.get('token_usage', {}).get('total_tokens')
+        if isinstance(tokens, (int, float)):
+            self.total_tokens += tokens
         
         self.results.append({
             'question': test_case['question'],
@@ -74,7 +76,7 @@ class EvalMetrics:
             'grounded': grounded,
             'evidence_found': f"{evidence_found}/{len(expected_evidence)}",
             'latency_ms': result.get('latency_ms', 0),
-            'tokens': result.get('token_usage', {}).get('total_tokens', 0),
+            'tokens': result.get('token_usage', {}).get('total_tokens'),
             'citations': result.get('citations', [])
         })
     
@@ -236,8 +238,10 @@ def run_test_suite(test_cases, metrics_name):
             retrieved_docs = RETRIEVER.invoke(test_case['question'])
             
             print(f"  Answer: {result['answer'][:100]}...")
+            tokens = result.get('token_usage', {}).get('total_tokens')
+            token_label = str(int(tokens)) if isinstance(tokens, (int, float)) else "n/a"
             print(f"  Latency: {result['latency_ms']:.0f}ms | "
-                  f"Tokens: {int(result['token_usage']['total_tokens'])}")
+                  f"Tokens: {token_label}")
             
             metrics.add_result(test_case, result, retrieved_docs)
             
